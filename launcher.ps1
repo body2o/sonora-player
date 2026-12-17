@@ -17,19 +17,25 @@ if (-not (Get-NetTCPConnection -LocalPort 8787 -State Listen -ErrorAction Silent
 }
 
 # 2) Serveo tunnel (skip if an ssh-to-serveo process already runs)
-$url = 'https://sonora-sync.serveousercontent.com'
+$url = 'https://sonora-sync-1.serveousercontent.com'
 $sshRunning = Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'ssh.exe' -and $_.CommandLine -match 'serveo\.net' }
 if (-not $sshRunning) {
     $key = Join-Path $env:USERPROFILE '.ssh\sonora_serveo'
     $log = Join-Path $root 'data\tunnel.log'
-    Remove-Item $log -Force -ErrorAction SilentlyContinue
-    Start-Process ssh -ArgumentList @('-i', $key, '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ServerAliveInterval=30', '-R', 'sonora-sync:80:localhost:8787', 'serveo.net') -WorkingDirectory $root -RedirectStandardOutput $log -RedirectStandardError (Join-Path $root 'data\tunnel.err.log') -WindowStyle Hidden
-    for ($i = 0; $i -lt 60; $i++) {
-        Start-Sleep -Milliseconds 500
-        if (Test-Path $log) {
-            $raw = Get-Content $log -Raw -ErrorAction SilentlyContinue
-            if ($raw -match 'https://[A-Za-z0-9.-]+\.serveousercontent\.com') { $url = $Matches[0]; break }
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        Remove-Item $log -Force -ErrorAction SilentlyContinue
+        $sshProc = Start-Process ssh -ArgumentList @('-i', $key, '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ServerAliveInterval=30', '-R', 'sonora-sync-1:80:localhost:8787', 'serveo.net') -WorkingDirectory $root -RedirectStandardOutput $log -RedirectStandardError (Join-Path $root 'data\tunnel.err.log') -WindowStyle Hidden -PassThru
+        $found = $null
+        for ($i = 0; $i -lt 30; $i++) {
+            Start-Sleep -Milliseconds 500
+            if ($sshProc.HasExited) { break }
+            if (Test-Path $log) {
+                $raw = Get-Content $log -Raw -ErrorAction SilentlyContinue
+                if ($raw -match 'https://[A-Za-z0-9.-]+\.serveousercontent\.com') { $found = $Matches[0]; break }
+            }
         }
+        if ($found) { $url = $found; break }
+        Start-Sleep -Seconds 3
     }
 }
 

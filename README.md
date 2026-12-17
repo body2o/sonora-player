@@ -113,7 +113,7 @@ npm run smoke     # اختبار تكامل للغرف والمزامنة (مح�
 - دوس مرتين على أيقونة **Sonora Sync** على الديسكتوب: بتشغّل السيرفر
   المحلي (`server.mjs`) وتانل Serveo بمفتاح SSH مسجل، وتفتح البرنامج
   كنافذة Edge على الرابط الثابت:
-  `https://sonora-sync.serveousercontent.com`
+  `https://sonora-sync-1.serveousercontent.com` (الاسم الأول `sonora-sync` علق عند Serveo فانتقلنا لهذا البديل — أي لينك قديم ملغي)
 - أول زيارة من كل متصفح ممكن تظهر صفحة تحذير Serveo — دوس
   **Continue to Site** مرة واحدة.
 - للإيقاف: أيقونة **Stop Sonora Sync** على الديسكتوب توقف السيرفر والتانل.
