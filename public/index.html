@@ -8,6 +8,7 @@
 </head>
 <body>
 <div id="bgLayer" aria-hidden="true"></div>
+<div id="bgWave" aria-hidden="true"></div>
 
 <!-- Entry -->
 <section id="entryScreen">
@@ -126,6 +127,13 @@
       <small>MP3 + ‎.ttml أو ‎.lrc بنفس الاسم — أو دوس هنا للاختيار</small>
       <input id="fileInput" type="file" multiple hidden accept="audio/*,.ttml,.lrc,image/*">
     </div>
+    <div id="streamBox">
+      <div class="sp-row">
+        <input id="streamQuery" type="text" placeholder="ابحث باسم الأغنية أو الصق لينك يوتيوب / سبوتيفاي…">
+        <button id="btnStreamAdd" type="button">تشغيل</button>
+      </div>
+      <small class="sp-note">بث مباشر كامل في الخلفية بدون تنزيل ملفات على جهازك — مع الكفر والليركس التلقائية.</small>
+    </div>
     <div id="uploadList"></div>
     <div id="trackList"></div>
     <div class="drawer-foot"><span id="storageLabel">التخزين: 0</span></div>
@@ -151,6 +159,18 @@
     <div class="set-row">
       <label for="toggleBlur">تمويه الأسطر المجاورة</label>
       <input id="toggleBlur" type="checkbox" checked>
+    </div>
+    <div class="set-row">
+      <label for="toggleWavyBg">خلفية مموجة بلون الأغنية</label>
+      <input id="toggleWavyBg" type="checkbox" checked>
+    </div>
+    <div class="set-row">
+      <label for="toggleWordFx">إضاءة وتكبير الكلمة الحالية</label>
+      <input id="toggleWordFx" type="checkbox" checked>
+    </div>
+    <div class="set-row">
+      <label for="toggleBeatBars">تفاعل البارات مع الإيقاع</label>
+      <input id="toggleBeatBars" type="checkbox" checked>
     </div>
   </div>
 </section>

@@ -70,8 +70,13 @@ export class Room {
     try { ws.send(JSON.stringify(obj)); } catch {}
   }
 
-  broadcastState() {
-    this.broadcast({ type: 'state', current: { ...this.state.current }, serverPos: this.serverPosNow() });
+  broadcastState(ack) {
+    const payload = { type: 'state', current: { ...this.state.current }, serverPos: this.serverPosNow() };
+    if (ack) {
+      payload.ackClientId = ack.clientId;
+      payload.ackSeq = ack.seq;
+    }
+    this.broadcast(payload);
   }
 
   broadcastPresence(except) {
@@ -80,6 +85,13 @@ export class Room {
 
   checkRate(ip) {
     const now = Date.now();
+    if (this.rateHits.size > 200) {
+      for (const [k, ts] of this.rateHits) {
+        const fresh = ts.filter((t) => now - t < 60000);
+        if (fresh.length) this.rateHits.set(k, fresh);
+        else this.rateHits.delete(k);
+      }
+    }
     const hits = (this.rateHits.get(ip) || []).filter((t) => now - t < 60000);
     if (hits.length >= 10) { this.rateHits.set(ip, hits); return false; }
     hits.push(now);
@@ -200,6 +212,10 @@ export class Room {
       const head = await this.mediaHead(this.mediaKey(hash, 'audio'));
       if (!head) return json({ error: 'ملف الصوت مش موجود' }, 400);
       const prev = this.state.tracks[hash];
+      const peaks = Array.isArray(body.peaks) && body.peaks.length > 0 && body.peaks.length <= 256 &&
+        body.peaks.every((v) => Number.isFinite(Number(v)))
+        ? body.peaks.map((v) => Math.round(Math.min(1, Math.max(0, Number(v))) * 1000) / 1000)
+        : ((prev && prev.peaks) || null);
       const track = {
         hash,
         title: String(body.title || 'بدون عنوان').slice(0, 200),
@@ -207,6 +223,7 @@ export class Room {
         durationSec: Number.isFinite(body.durationSec) ? body.durationSec : null,
         lyricsType: body.lyricsType === 'ttml' || body.lyricsType === 'lrc' ? body.lyricsType : null,
         coverExt: body.coverExt || null,
+        peaks,
         size: head.size,
         addedBy: String(body.addedBy || '').slice(0, 60),
         addedAt: prev ? prev.addedAt : Date.now(),
@@ -290,6 +307,7 @@ export class Room {
           'content-length': String(total),
           'accept-ranges': 'bytes',
           'access-control-allow-origin': '*',
+          'cache-control': 'public, max-age=31536000, immutable',
         },
       });
     }
@@ -314,16 +332,17 @@ export class Room {
     const obj = await this.mediaGet(key);
     if (!obj) return json({ error: 'مش موجود' }, 404);
     const slice = obj.bytes.slice(start, end + 1);
-    return new Response(request.method === 'HEAD' ? null : slice, {
-      status: 206,
-      headers: {
-        'content-type': contentType,
-        'content-range': `bytes ${start}-${end}/${total}`,
-        'content-length': String(length),
-        'accept-ranges': 'bytes',
-        'access-control-allow-origin': '*',
-      },
-    });
+      return new Response(request.method === 'HEAD' ? null : slice, {
+        status: 206,
+        headers: {
+          'content-type': contentType,
+          'content-range': `bytes ${start}-${end}/${total}`,
+          'content-length': String(length),
+          'accept-ranges': 'bytes',
+          'access-control-allow-origin': '*',
+          'cache-control': 'public, max-age=31536000, immutable',
+        },
+      });
   }
 
   async putLyrics(request, hash) {
@@ -415,7 +434,7 @@ export class Room {
         c.anchorPos = 0;
         c.anchorTs = now;
         await this.persist();
-        this.broadcastState();
+        this.broadcastState(msg.seq ? { clientId: att.clientId, seq: msg.seq } : null);
         break;
       }
       case 'play': {
@@ -426,7 +445,7 @@ export class Room {
           c.status = 'playing'; c.anchorPos = 0; c.anchorTs = now;
         } else break;
         await this.persist();
-        this.broadcastState();
+        this.broadcastState(msg.seq ? { clientId: att.clientId, seq: msg.seq } : null);
         break;
       }
       case 'pause': {
@@ -435,7 +454,7 @@ export class Room {
         c.anchorTs = now;
         c.status = 'paused';
         await this.persist();
-        this.broadcastState();
+        this.broadcastState(msg.seq ? { clientId: att.clientId, seq: msg.seq } : null);
         break;
       }
       case 'seek': {
@@ -445,7 +464,7 @@ export class Room {
         c.anchorPos = pos;
         c.anchorTs = now;
         await this.persist();
-        this.broadcastState();
+        this.broadcastState(msg.seq ? { clientId: att.clientId, seq: msg.seq } : null);
         break;
       }
       case 'ended': {
@@ -458,7 +477,9 @@ export class Room {
         break;
       }
       case 'buffering':
-        this.broadcast({ type: 'peerBuffering', clientId: att.clientId || '', flag: !!msg.flag }, ws);
+        att.buffering = !!msg.flag;
+        try { ws.serializeAttachment(att); } catch {}
+        this.broadcast({ type: 'peerBuffering', clientId: att.clientId || '', flag: att.buffering }, ws);
         break;
       case 'stateRequest':
         this.sendTo(ws, { type: 'state', current: { ...c }, serverPos: this.serverPosNow(now) });
@@ -469,8 +490,13 @@ export class Room {
   }
 
   async webSocketClose(ws) {
+    let att = {};
+    try { att = ws.deserializeAttachment() || {}; } catch {}
     try { ws.close(); } catch {}
     await this.ensureState();
+    if (att.buffering && att.clientId) {
+      this.broadcast({ type: 'peerBuffering', clientId: att.clientId, flag: false });
+    }
     this.broadcastPresence();
   }
 

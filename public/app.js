@@ -7,8 +7,16 @@
 
   function parseTimecode(str) {
     if (typeof str !== 'string') return null;
-    const s = str.trim();
+    let s = str.trim();
     if (!s) return null;
+    if (/^\d+(?:\.\d+)?ms$/i.test(s)) {
+      const ms = parseFloat(s.slice(0, -2));
+      return Number.isFinite(ms) ? ms / 1000 : null;
+    }
+    if (/^\d+(?:\.\d+)?s$/i.test(s)) {
+      const sec = parseFloat(s.slice(0, -1));
+      return Number.isFinite(sec) ? sec : null;
+    }
     const parts = s.split(':');
     if (parts.length > 3) return null;
     // Last part may carry a fraction after '.' or ','.
@@ -79,16 +87,18 @@
   function parseTTML(xml) {
     const empty = { mode: 'line', lines: [] };
     if (typeof xml !== 'string' || !xml) return empty;
+    const cleanXml = xml.replace(/<!--[\s\S]*?-->/g, '');
     const lines = [];
     let anyWords = false;
     try {
       const pRe = /<p\b([^>]*)>([\s\S]*?)<\/p\s*>/gi;
       let pm;
-      while ((pm = pRe.exec(xml)) !== null) {
+      while ((pm = pRe.exec(cleanXml)) !== null) {
         const pAttrs = parseAttrs(pm[1]);
         const start = parseTimecode(pAttrs['begin']);
         if (start === null) continue;
-        const end = parseTimecode(pAttrs['end']) ?? start;
+        const pDur = parseTimecode(pAttrs['dur']);
+        const end = parseTimecode(pAttrs['end']) ?? (pDur !== null ? start + pDur : start);
         const inner = pm[2];
 
         const words = [];
@@ -119,10 +129,13 @@
           } else if (role === 'x-bg') {
             if (textContent) bgParts.push(textContent);
           } else if (textContent) {
+            const wStart = parseTimecode(spanAttrs['begin']) ?? start;
+            const wDur = parseTimecode(spanAttrs['dur']);
+            const wEnd = parseTimecode(spanAttrs['end']) ?? (wDur !== null ? wStart + wDur : wStart);
             words.push({
               text: textContent,
-              start: parseTimecode(spanAttrs['begin']) ?? start,
-              end: parseTimecode(spanAttrs['end']) ?? start,
+              start: wStart,
+              end: wEnd,
               spaceBefore: words.length > 0 ? /\s/.test(stripTags(textBefore)) : false,
             });
           }
@@ -135,7 +148,9 @@
           line.words = words;
           anyWords = true;
         } else {
-          line.text = stripTags(inner).replace(/\s+/g, ' ').trim();
+          const plain = stripTags(inner).replace(/\s+/g, ' ').trim();
+          if (!plain && !translationParts.length && !bgParts.length) continue;
+          line.text = plain;
         }
         if (translationParts.length) line.translation = translationParts.join(' ');
         if (bgParts.length) line.bg = bgParts.join(' ');
@@ -256,10 +271,12 @@
         const id = String.fromCharCode(b[offset], b[offset + 1], b[offset + 2], b[offset + 3]);
         if (!/^[A-Z0-9]{4}$/.test(id)) break;
         const frameSize = major === 4
-          ? ((b[offset + 4] << 21) | (b[offset + 5] << 14) | (b[offset + 6] << 7) | b[offset + 7])
-          : ((b[offset + 4] << 24) | (b[offset + 5] << 16) | (b[offset + 6] << 8) | b[offset + 7]);
+          ? (((b[offset + 4] & 0x7f) << 21) | ((b[offset + 5] & 0x7f) << 14) | ((b[offset + 6] & 0x7f) << 7) | (b[offset + 7] & 0x7f))
+          : (((b[offset + 4] << 24) | (b[offset + 5] << 16) | (b[offset + 6] << 8) | b[offset + 7]) >>> 0);
+        if (frameSize <= 0) break;
         const dataStart = offset + 10;
         const dataEnd = Math.min(dataStart + frameSize, b.length);
+        if (dataStart > b.length) break;
         const data = b.subarray(dataStart, dataEnd);
         if (id === 'TIT2') out.title = decodeTextFrame(data);
         else if (id === 'TPE1') out.artist = decodeTextFrame(data);
@@ -389,6 +406,24 @@
     return out;
   }
 
+  function extractPeaksFromSamples(ch, count = 140) {
+    if (!ch || !ch.length || count <= 0) return [];
+    const block = Math.max(1, Math.floor(ch.length / count));
+    const stride = Math.max(1, Math.floor(block / 200));
+    const arr = [];
+    for (let i = 0; i < count; i++) {
+      let max = 0;
+      const off = i * block;
+      const limit = Math.min(block, ch.length - off);
+      for (let j = 0; j < limit; j += stride) {
+        const v = Math.abs(ch[off + j] || 0);
+        if (v > max) max = v;
+      }
+      arr.push(Math.round(Math.min(1, max) * 1000) / 1000);
+    }
+    return arr;
+  }
+
   const SonoraCore = {
     parseTimecode,
     parseTTML,
@@ -399,6 +434,7 @@
     estimateOffset,
     sha256Hex,
     pairDroppedFiles,
+    extractPeaksFromSamples,
   };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = SonoraCore;
@@ -425,23 +461,36 @@ function initSonoraApp() {
     },
   };
 
-  /* ---- preferences (font scale / translation / blur) ---- */
+  /* ---- preferences (font scale / translation / blur / fx / volume) ---- */
   const prefs = Object.assign(
-    { fontScale: 1, showTranslation: true, blurNeighbors: true },
+    { fontScale: 1, showTranslation: true, blurNeighbors: true, wavyBg: true, wordFx: true, beatBars: true, volume: 0.9 },
     store.get('sonora:prefs', {})
   );
   function applyPrefs() {
     document.documentElement.style.setProperty('--lyr-scale', String(prefs.fontScale));
     document.body.classList.toggle('hide-tr', !prefs.showTranslation);
     document.body.classList.toggle('no-blur', !prefs.blurNeighbors);
+    document.body.classList.toggle('no-wave-bg', !prefs.wavyBg);
+    document.body.classList.toggle('no-word-fx', !prefs.wordFx);
     $('fontRange').value = String(prefs.fontScale);
     $('toggleTranslation').checked = !!prefs.showTranslation;
     $('toggleBlur').checked = !!prefs.blurNeighbors;
+    $('toggleWavyBg').checked = !!prefs.wavyBg;
+    $('toggleWordFx').checked = !!prefs.wordFx;
+    $('toggleBeatBars').checked = !!prefs.beatBars;
   }
   function savePrefs() { store.set('sonora:prefs', prefs); }
   $('fontRange').addEventListener('input', (e) => { prefs.fontScale = parseFloat(e.target.value); applyPrefs(); savePrefs(); });
   $('toggleTranslation').addEventListener('change', (e) => { prefs.showTranslation = e.target.checked; applyPrefs(); savePrefs(); });
   $('toggleBlur').addEventListener('change', (e) => { prefs.blurNeighbors = e.target.checked; applyPrefs(); savePrefs(); });
+  $('toggleWavyBg').addEventListener('change', (e) => { prefs.wavyBg = e.target.checked; applyPrefs(); savePrefs(); });
+  $('toggleWordFx').addEventListener('change', (e) => { prefs.wordFx = e.target.checked; applyPrefs(); savePrefs(); });
+  $('toggleBeatBars').addEventListener('change', (e) => {
+    prefs.beatBars = e.target.checked;
+    applyPrefs();
+    savePrefs();
+    if (typeof drawWave === 'function') drawWave();
+  });
   applyPrefs();
 
   /* ---- room entry / routing ---- */
@@ -503,6 +552,10 @@ function initSonoraApp() {
     }
   });
 
+  $('createName').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('btnCreateRoom').click(); });
+  $('joinCode').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('btnJoinRoom').click(); });
+  $('joinName').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('btnJoinRoom').click(); });
+
   const urlCode = roomCodeFromUrl();
   if (urlCode) {
     const storedName = store.get('sonora:name:' + urlCode, null);
@@ -560,7 +613,9 @@ function initSonoraApp() {
   const PLAY_SVG = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg>';
   const PAUSE_SVG = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>';
   const audio = $('audioEl');
-  audio.volume = parseFloat($('volumeRange').value || '0.9');
+  const initialVol = Number.isFinite(prefs.volume) ? Math.min(1, Math.max(0, prefs.volume)) : 0.9;
+  $('volumeRange').value = String(initialVol);
+  audio.volume = initialVol;
 
   const tracksByHash = new Map();
   let current = { hash: null, epoch: 0, status: 'idle', anchorPos: 0, anchorTs: 0 };
@@ -573,15 +628,68 @@ function initSonoraApp() {
   let loadedHash = null;
   let lyricsData = null;
   let lineEls = [];
+  let lineWordSpans = [];
   let activeIdx = -1;
   let follow = true;
   let lyricOffsetSec = 0;
   let peaksCache = new Map();
   let peaks = null;
-  let lastEndedEpoch = -1;
+  let endedSent = false;
+  let latestServerPos = 0;
+  let lastRafTime = NaN;
   let autoplayBlocked = false;
   let waveDragging = false;
+  let cmdSeq = 0;
+  let pendingAckSeq = 0;
+  let pendingAckTimer = null;
+  let activeBlobUrl = null;
+  const memAudioCache = new Map();
   const bufferingClients = new Set();
+
+  function revokeActiveBlob() {
+    if (activeBlobUrl) {
+      URL.revokeObjectURL(activeBlobUrl);
+      activeBlobUrl = null;
+    }
+  }
+  async function getCachedAudioBlob(hash) {
+    if (memAudioCache.has(hash)) return memAudioCache.get(hash);
+    if (typeof caches === 'undefined') return null;
+    try {
+      const cache = await caches.open('sonora-audio-v1');
+      const res = await cache.match('/__sonora_audio/' + hash);
+      if (res) return await res.blob();
+    } catch (e) {}
+    return null;
+  }
+  async function putCachedAudio(hash, blob) {
+    if (!blob) return;
+    if (memAudioCache.size >= 4) {
+      const firstKey = memAudioCache.keys().next().value;
+      if (firstKey && firstKey !== hash) memAudioCache.delete(firstKey);
+    }
+    memAudioCache.set(hash, blob);
+    if (typeof caches === 'undefined') return;
+    try {
+      const cache = await caches.open('sonora-audio-v1');
+      await cache.put('/__sonora_audio/' + hash, new Response(blob, { headers: { 'content-type': blob.type || 'audio/mpeg' } }));
+    } catch (e) {}
+  }
+  const bgCaching = new Set();
+  async function warmAudioCache(hash) {
+    if (!hash || bgCaching.has(hash) || memAudioCache.has(hash)) return;
+    bgCaching.add(hash);
+    try {
+      if (await getCachedAudioBlob(hash)) return;
+      const r = await fetch(trackUrl(hash, 'audio'));
+      if (!r.ok) return;
+      const blob = await r.blob();
+      await putCachedAudio(hash, blob);
+    } catch (e) {
+    } finally {
+      bgCaching.delete(hash);
+    }
+  }
 
   const serverNow = () => Date.now() + offsetMs;
   const trackUrl = (hash, kind) => `/api/rooms/${room.code}/tracks/${hash}/${kind}`;
@@ -650,11 +758,26 @@ function initSonoraApp() {
         cur.n++; cur.r += r; cur.g += gg; cur.b += b;
         buckets.set(key, cur);
       }
-      let best = null;
-      for (const v of buckets.values()) if (!best || v.n > best.n) best = v;
+      const sorted = [...buckets.values()].sort((a, b) => b.n - a.n);
+      const best = sorted[0];
       if (best) {
-        document.documentElement.style.setProperty('--tint',
-          `rgb(${Math.round(best.r / best.n)},${Math.round(best.g / best.n)},${Math.round(best.b / best.n)})`);
+        const r1 = Math.round(best.r / best.n), g1 = Math.round(best.g / best.n), b1 = Math.round(best.b / best.n);
+        document.documentElement.style.setProperty('--tint', `rgb(${r1},${g1},${b1})`);
+        const second = sorted.find((v) => {
+          const dr = Math.round(v.r / v.n) - r1;
+          const dg = Math.round(v.g / v.n) - g1;
+          const db = Math.round(v.b / v.n) - b1;
+          return (dr * dr + dg * dg + db * db) > 1800;
+        });
+        if (second) {
+          const r2 = Math.round(second.r / second.n), g2 = Math.round(second.g / second.n), b2 = Math.round(second.b / second.n);
+          document.documentElement.style.setProperty('--tint2', `rgb(${r2},${g2},${b2})`);
+        } else {
+          const r2 = Math.min(255, Math.round(r1 * 1.25 + 24));
+          const g2 = Math.min(255, Math.round(g1 * 1.25 + 20));
+          const b2 = Math.min(255, Math.round(b1 * 1.25 + 16));
+          document.documentElement.style.setProperty('--tint2', `rgb(${r2},${g2},${b2})`);
+        }
       }
     } catch (e) {}
   }
@@ -680,13 +803,16 @@ function initSonoraApp() {
       ph.hidden = false;
       $('coverInitial').textContent = track ? ((track.title || '♪').trim().charAt(0) || '♪') : '♪';
       document.documentElement.style.setProperty('--tint', '#6b5636');
+      document.documentElement.style.setProperty('--tint2', '#8c6d42');
     }
   }
 
   function showNoLyrics() {
     lyricsData = null;
     lineEls = [];
+    lineWordSpans = [];
     activeIdx = -1;
+    lastRafTime = NaN;
     $('lyricsInner').innerHTML = '<p class="no-lyrics-note">مفيش ليركس للأغنية دي</p>';
   }
 
@@ -694,20 +820,28 @@ function initSonoraApp() {
     const inner = $('lyricsInner');
     inner.innerHTML = '';
     lineEls = [];
+    lineWordSpans = [];
     activeIdx = -1;
+    lastRafTime = NaN;
     if (!lyricsData || !lyricsData.lines.length) { showNoLyrics(); return; }
     lyricsData.lines.forEach((line, idx) => {
       const el = document.createElement('div');
       el.className = 'lyr-line';
       el.dataset.idx = String(idx);
       const textForDir = line.words ? line.words.map((w) => w.text).join(' ') : (line.text || '');
-      if (isRTLText(textForDir)) el.classList.add('rtl');
+      const rtl = isRTLText(textForDir);
+      if (rtl) el.classList.add('rtl');
+      const spans = [];
       if (line.words) {
+        const canPop = !rtl || line.words.every((w, wi) => wi === 0 || w.spaceBefore);
+        if (canPop) el.classList.add('can-pop');
         line.words.forEach((w) => {
+          if (w.spaceBefore) el.appendChild(document.createTextNode(' '));
           const s = document.createElement('span');
           s.className = 'w';
-          s.textContent = (w.spaceBefore ? ' ' : '') + w.text;
+          s.textContent = w.text;
           el.appendChild(s);
+          spans.push(s);
         });
       } else {
         const s = document.createElement('span');
@@ -727,9 +861,13 @@ function initSonoraApp() {
         tr.textContent = line.translation;
         el.appendChild(tr);
       }
-      el.addEventListener('click', () => seekTo(line.start));
+      el.addEventListener('click', () => {
+        if (!follow) setFollow(true);
+        seekTo(line.start);
+      });
       inner.appendChild(el);
       lineEls.push(el);
+      lineWordSpans.push(spans);
     });
     updateLineClasses((audio.currentTime || 0) + lyricOffsetSec);
   }
@@ -738,17 +876,40 @@ function initSonoraApp() {
     if (!lyricsData || !lyricsData.lines.length) return -1;
     let idx = -1;
     const lines = lyricsData.lines;
+    const tEps = t + 0.02;
     for (let i = 0; i < lines.length; i++) {
-      if (lines[i].start <= t) idx = i; else break;
+      if (lines[i].start <= tEps) idx = i; else break;
     }
     return idx;
   }
 
-  function updateLineClasses(t) {
+  function updateLineWordFill(idx, t) {
+    if (idx < 0 || !lyricsData) return;
+    const line = lyricsData.lines[idx];
+    const spans = lineWordSpans[idx];
+    if (!line || !line.words || !spans || !spans.length) return;
+    const doFx = !!prefs.wordFx;
+    for (let i = 0; i < line.words.length; i++) {
+      const span = spans[i];
+      if (!span) continue;
+      const w = line.words[i];
+      const dur = Math.max(0.001, (w.end - w.start) || 0.001);
+      const p = Math.min(1, Math.max(0, (t - w.start) / dur));
+      span.style.setProperty('--p', p.toFixed(3));
+      const pop = (doFx && p > 0 && p < 1) ? Math.min(1, p * 5, (1 - p) * 5) : 0;
+      span.style.setProperty('--pop', pop.toFixed(3));
+    }
+  }
+
+  function updateLineClasses(t, forceInstant) {
     if (!lineEls.length) return;
     const idx = activeIndexAt(t);
     if (idx === activeIdx) return;
+    const prevIdx = activeIdx;
     activeIdx = idx;
+    if (prevIdx >= 0 && lineWordSpans[prevIdx]) {
+      for (const s of lineWordSpans[prevIdx]) s.style.setProperty('--pop', '0');
+    }
     lineEls.forEach((el, i) => {
       el.classList.toggle('active', i === idx);
       el.classList.toggle('past', idx >= 0 && i < idx);
@@ -756,7 +917,8 @@ function initSonoraApp() {
     });
     if (idx >= 0 && follow) {
       const el = lineEls[idx];
-      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      const jump = forceInstant || prevIdx < 0 || Math.abs(idx - prevIdx) > 3;
+      if (el) el.scrollIntoView({ behavior: jump ? 'auto' : 'smooth', block: 'center' });
     }
   }
 
@@ -773,15 +935,30 @@ function initSonoraApp() {
     loadedHash = hash;
     lyricsData = null;
     lineEls = [];
+    lineWordSpans = [];
     activeIdx = -1;
-    peaks = peaksCache.get(hash) || null;
+    lastRafTime = NaN;
     const track = tracksByHash.get(hash);
+    if (track && Array.isArray(track.peaks) && track.peaks.length) {
+      peaksCache.set(hash, track.peaks);
+      peaks = track.peaks;
+    } else {
+      peaks = peaksCache.get(hash) || null;
+    }
     $('lyricsInner').innerHTML = '';
     if (!track) return;
     $('trackTitle').textContent = track.title || 'بدون عنوان';
     $('trackArtist').textContent = track.artist || '';
     setCover(hash, track);
-    audio.src = trackUrl(hash, 'audio');
+    revokeActiveBlob();
+    const cachedBlob = await getCachedAudioBlob(hash);
+    if (loadedHash !== hash) return;
+    if (cachedBlob) {
+      activeBlobUrl = URL.createObjectURL(cachedBlob);
+      audio.src = activeBlobUrl;
+    } else {
+      audio.src = trackUrl(hash, 'audio');
+    }
     audio.load();
     lyricOffsetSec = parseFloat(store.get('sonora:offset:' + hash, 0)) || 0;
     updateOffsetLabel();
@@ -789,18 +966,20 @@ function initSonoraApp() {
       try {
         const r = await fetch(trackUrl(hash, 'lyrics'));
         if (loadedHash !== hash) return;
-        if (!r.ok) { showNoLyrics(); return; }
-        const text = await r.text();
-        if (loadedHash !== hash) return;
-        lyricsData = track.lyricsType === 'ttml' ? C.parseTTML(text) : C.parseLRC(text);
-        renderLyrics();
+        if (!r.ok) { showNoLyrics(); }
+        else {
+          const text = await r.text();
+          if (loadedHash !== hash) return;
+          lyricsData = track.lyricsType === 'ttml' ? C.parseTTML(text) : C.parseLRC(text);
+          renderLyrics();
+        }
       } catch (e) {
         if (loadedHash === hash) showNoLyrics();
       }
     } else {
       showNoLyrics();
     }
-    computePeaks(hash);
+    if (!peaks && track.source !== 'stream') computePeaks(hash);
     drawWave();
   }
 
@@ -808,10 +987,13 @@ function initSonoraApp() {
     loadedHash = null;
     lyricsData = null;
     lineEls = [];
+    lineWordSpans = [];
     activeIdx = -1;
+    lastRafTime = NaN;
     peaks = null;
     audio.pause();
     audio.removeAttribute('src');
+    revokeActiveBlob();
     try { audio.load(); } catch (e) {}
     $('lyricsInner').innerHTML = '';
     $('trackTitle').textContent = 'لسه مفيش أغنية';
@@ -821,6 +1003,7 @@ function initSonoraApp() {
     $('coverInitial').textContent = '♪';
     $('bgLayer').style.backgroundImage = 'none';
     document.documentElement.style.setProperty('--tint', '#6b5636');
+    document.documentElement.style.setProperty('--tint2', '#8c6d42');
     updateTimeLabel(true);
     drawWave();
   }
@@ -844,6 +1027,8 @@ function initSonoraApp() {
       if (!autoplayBlocked) $('autoplayOverlay').hidden = true;
       correctionTick();
     } else {
+      autoplayBlocked = false;
+      $('autoplayOverlay').hidden = true;
       audio.pause();
       audio.playbackRate = 1;
       if (audio.readyState > 0 && Number.isFinite(serverPos)) {
@@ -857,6 +1042,8 @@ function initSonoraApp() {
   }
 
   async function applyCurrent(cur, serverPos) {
+    const prevStatus = current.status;
+    const prevEpoch = current.epoch;
     current = {
       hash: cur.hash || null,
       epoch: cur.epoch || 0,
@@ -864,15 +1051,21 @@ function initSonoraApp() {
       anchorPos: cur.anchorPos || 0,
       anchorTs: cur.anchorTs || 0,
     };
+    latestServerPos = Number.isFinite(serverPos) ? serverPos : 0;
+    if (current.status === 'playing' && (prevStatus !== 'playing' || prevEpoch !== current.epoch)) {
+      endedSent = false;
+    }
     $('emptyState').hidden = !!current.hash;
     $('stoppedOverlay').hidden = current.status !== 'stopped';
-    if (current.hash && current.hash !== loadedHash) {
-      await loadTrack(current.hash);
-    } else if (!current.hash && loadedHash) {
+    const targetHash = current.hash;
+    if (targetHash && targetHash !== loadedHash) {
+      await loadTrack(targetHash);
+      if (current.hash !== targetHash || loadedHash !== targetHash) return;
+    } else if (!targetHash && loadedHash) {
       clearLoadedTrack();
     }
     updatePlayingStyles();
-    applyRemotePlayback(serverPos);
+    applyRemotePlayback(latestServerPos);
   }
 
   function correctionTick() {
@@ -898,28 +1091,60 @@ function initSonoraApp() {
     }
   }
 
+  function sendControlCmd(obj) {
+    cmdSeq += 1;
+    pendingAckSeq = cmdSeq;
+    clearTimeout(pendingAckTimer);
+    pendingAckTimer = setTimeout(() => { pendingAckSeq = 0; }, 1500);
+    sendCmd({ ...obj, seq: cmdSeq });
+  }
+
   function handleServerMessage(m) {
     switch (m.type) {
       case 'welcome': {
         myClientId = m.clientId || null;
+        tracksByHash.clear();
+        bufferingClients.clear();
+        $('bufferBadge').hidden = true;
         (m.tracks || []).forEach((t) => tracksByHash.set(t.hash, t));
         if (typeof renderTrackList === 'function') renderTrackList();
         renderPresence(m.members || []);
         applyCurrent(m.current || current, m.serverPos);
         break;
       }
-      case 'presence':
-        renderPresence(m.members || []);
+      case 'presence': {
+        const list = m.members || [];
+        renderPresence(list);
+        const activeIds = new Set(list.map((x) => x.clientId).filter(Boolean));
+        for (const id of bufferingClients) {
+          if (!activeIds.has(id)) bufferingClients.delete(id);
+        }
+        $('bufferBadge').hidden = bufferingClients.size === 0;
         break;
+      }
       case 'pong': {
         pingSamples.push({ t0: m.t0, serverTs: m.serverTs, t1: Date.now() });
         if (pingSamples.length > 20) pingSamples = pingSamples.slice(-20);
         offsetMs = C.estimateOffset(pingSamples);
         break;
       }
-      case 'state':
-        applyCurrent(m.current || current, m.serverPos);
+      case 'state': {
+        const sc = m.current || current;
+        if (m.ackClientId && m.ackClientId === myClientId && m.ackSeq) {
+          if (m.ackSeq < pendingAckSeq && sc.epoch === current.epoch && sc.hash === current.hash) break;
+          if (m.ackSeq >= pendingAckSeq) {
+            pendingAckSeq = 0;
+            clearTimeout(pendingAckTimer);
+          }
+        } else if (pendingAckSeq > 0 && sc.epoch === current.epoch && sc.hash === current.hash) {
+          break;
+        } else {
+          pendingAckSeq = 0;
+          clearTimeout(pendingAckTimer);
+        }
+        applyCurrent(sc, m.serverPos);
         break;
+      }
       case 'trackAdded':
         if (m.track) tracksByHash.set(m.track.hash, m.track);
         if (typeof renderTrackList === 'function') renderTrackList();
@@ -948,13 +1173,22 @@ function initSonoraApp() {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     try { ws = new WebSocket(`${proto}//${location.host}/api/rooms/${room.code}/ws`); }
     catch (e) { scheduleReconnect(); return; }
-    ws.addEventListener('open', () => { sendCmd({ type: 'join', name: room.name }); });
+    ws.addEventListener('open', () => {
+      sendCmd({ type: 'join', name: room.name });
+      sendCmd({ type: 'ping', t0: Date.now() });
+      setTimeout(() => sendCmd({ type: 'ping', t0: Date.now() }), 300);
+      setTimeout(() => sendCmd({ type: 'ping', t0: Date.now() }), 800);
+    });
     ws.addEventListener('message', (ev) => {
       let m;
       try { m = JSON.parse(ev.data); } catch (e) { return; }
       handleServerMessage(m);
     });
-    ws.addEventListener('close', () => scheduleReconnect());
+    ws.addEventListener('close', () => {
+      bufferingClients.clear();
+      $('bufferBadge').hidden = true;
+      scheduleReconnect();
+    });
     ws.addEventListener('error', () => { try { ws.close(); } catch (e) {} });
   }
 
@@ -962,32 +1196,57 @@ function initSonoraApp() {
 
   document.addEventListener('sonora:enter-room', () => { connectWs(); });
 
-  /* ---- waveform ---- */
+  /* ---- waveform + audio-reactive beat bars ---- */
+  let audioCtx = null;
+  let audioAnalyser = null;
+  let audioSource = null;
+  let freqBins = null;
+  const barLevels = new Float32Array(512);
+
+  function ensureAudioAnalyser() {
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      if (!audioCtx) {
+        audioCtx = new AC();
+        audioAnalyser = audioCtx.createAnalyser();
+        audioAnalyser.fftSize = 256;
+        audioAnalyser.smoothingTimeConstant = 0.72;
+        audioSource = audioCtx.createMediaElementSource(audio);
+        audioSource.connect(audioAnalyser);
+        audioAnalyser.connect(audioCtx.destination);
+        freqBins = new Uint8Array(audioAnalyser.frequencyBinCount);
+      }
+      if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+      return audioAnalyser;
+    } catch (e) {
+      return null;
+    }
+  }
+  const unlockAnalyserOnGesture = () => { ensureAudioAnalyser(); };
+  document.addEventListener('pointerdown', unlockAnalyserOnGesture, { once: true, passive: true });
+  document.addEventListener('keydown', unlockAnalyserOnGesture, { once: true, passive: true });
+
+  async function decodePeaksFromBuffer(arrayBuffer) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    const ctx = new AC();
+    try {
+      const decoded = await ctx.decodeAudioData(arrayBuffer);
+      return C.extractPeaksFromSamples(decoded.getChannelData(0), 140);
+    } finally {
+      try { await ctx.close(); } catch (e) {}
+    }
+  }
+
   async function computePeaks(hash) {
     try {
       if (peaksCache.has(hash)) { peaks = peaksCache.get(hash); drawWave(); return; }
       const r = await fetch(trackUrl(hash, 'audio'));
       if (!r.ok) throw new Error('audio fetch failed');
       const buf = await r.arrayBuffer();
-      const AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) throw new Error('no AudioContext');
-      const ctx = new AC();
-      const decoded = await ctx.decodeAudioData(buf);
-      try { await ctx.close(); } catch (e) {}
-      const ch = decoded.getChannelData(0);
-      const N = 140;
-      const block = Math.max(1, Math.floor(ch.length / N));
-      const stride = Math.max(1, Math.floor(block / 200));
-      const arr = [];
-      for (let i = 0; i < N; i++) {
-        let max = 0;
-        const off = i * block;
-        for (let j = 0; j < block; j += stride) {
-          const v = Math.abs(ch[off + j] || 0);
-          if (v > max) max = v;
-        }
-        arr.push(max);
-      }
+      const arr = await decodePeaksFromBuffer(buf);
+      if (!arr || !arr.length) throw new Error('no AudioContext');
       peaksCache.set(hash, arr);
       if (loadedHash === hash) { peaks = arr; drawWave(); }
     } catch (e) {
@@ -1012,16 +1271,41 @@ function initSonoraApp() {
     const frac = dur > 0 ? Math.min(1, Math.max(0, pos / dur)) : 0;
     const data = peaks;
     const gap = 3;
-    const count = data ? data.length : Math.max(10, Math.floor(w / 10));
+    const count = Math.min(barLevels.length, data ? data.length : Math.max(10, Math.floor(w / 10)));
     const step = w / count;
+
+    let beatActive = false;
+    let bassPunch = 0;
+    if (prefs.beatBars && !audio.paused && audioAnalyser && freqBins) {
+      audioAnalyser.getByteFrequencyData(freqBins);
+      for (let b = 0; b < 6; b++) bassPunch += freqBins[b];
+      bassPunch = bassPunch / (6 * 255);
+      beatActive = true;
+    }
+
     for (let i = 0; i < count; i++) {
-      const v = data ? data[i] : 0.28 + 0.16 * Math.sin(i * 0.7) * Math.sin(i * 0.13 + 1);
-      const bh = Math.max(5, v * (h * 0.84));
+      const baseV = data ? data[i] : 0.28 + 0.16 * Math.sin(i * 0.7) * Math.sin(i * 0.13 + 1);
+      if (beatActive) {
+        const normPos = Math.abs((i / Math.max(1, count - 1)) * 2 - 1);
+        const binIdx = Math.min(freqBins.length - 1, Math.floor(Math.pow(normPos, 1.35) * (freqBins.length * 0.65)));
+        const spec = freqBins[binIdx] / 255;
+        const targetEnergy = Math.min(1, spec * 0.72 + bassPunch * 0.38);
+        barLevels[i] = barLevels[i] * 0.56 + targetEnergy * 0.44;
+      } else {
+        barLevels[i] = barLevels[i] * 0.8;
+      }
+      const live = barLevels[i];
+      const bh = prefs.beatBars
+        ? Math.max(5, Math.min(h * 0.94, baseV * (h * 0.52) + live * (h * 0.58)))
+        : Math.max(5, baseV * (h * 0.84));
       const bw = Math.max(2, step - gap);
       const x = i * step + (step - bw) / 2;
       const y = (h - bh) / 2;
       const played = (i + 0.5) / count <= frac;
-      g.fillStyle = played ? 'rgba(236,224,196,0.95)' : 'rgba(200,171,125,0.38)';
+      const boost = prefs.beatBars ? Math.min(0.28, live * 0.28) : 0;
+      g.fillStyle = played
+        ? `rgba(242,230,204,${Math.min(1, 0.92 + boost).toFixed(2)})`
+        : `rgba(200,171,125,${Math.min(0.75, 0.34 + boost).toFixed(2)})`;
       const r = Math.min(3, bw / 2);
       g.beginPath();
       if (g.roundRect) g.roundRect(x, y, bw, bh, r); else g.rect(x, y, bw, bh);
@@ -1061,11 +1345,26 @@ function initSonoraApp() {
   /* ---- transport ---- */
   function seekTo(pos) {
     if (!current.hash || !Number.isFinite(pos)) return;
-    const dur = audio.duration || 0;
+    const dur = audio.duration || (tracksByHash.get(loadedHash) || {}).durationSec || 0;
     const clamped = Math.max(0, dur > 0 ? Math.min(pos, dur) : pos);
-    sendCmd({ type: 'seek', pos: clamped });
+    if (current.status === 'stopped') {
+      current.status = 'playing';
+      endedSent = false;
+      $('stoppedOverlay').hidden = true;
+      sendControlCmd({ type: 'play' });
+    }
+    current.anchorPos = clamped;
+    current.anchorTs = serverNow();
+    sendControlCmd({ type: 'seek', pos: clamped });
     try { audio.currentTime = clamped; } catch (e) {}
+    if (current.status === 'playing' && audio.paused && !autoplayBlocked) tryLocalPlay();
+    const lt = clamped + lyricOffsetSec;
+    lastRafTime = lt;
+    updateLineClasses(lt, true);
+    updateLineWordFill(activeIdx, lt);
+    updateTimeLabel(true);
     drawWave(clamped);
+    updatePlayIcon();
   }
 
   function localPlayOnly() {
@@ -1080,12 +1379,47 @@ function initSonoraApp() {
   $('btnPlay').addEventListener('click', () => {
     if (!current.hash) { openDrawer(); return; }
     if (current.status === 'playing' && audio.paused && autoplayBlocked) { localPlayOnly(); return; }
-    if (audio.paused) sendCmd({ type: 'play' });
-    else sendCmd({ type: 'pause' });
+    if (current.status === 'playing' && !audio.paused) {
+      current.anchorPos = audio.currentTime || 0;
+      current.anchorTs = serverNow();
+      current.status = 'paused';
+      audio.pause();
+      audio.playbackRate = 1;
+      updatePlayIcon();
+      sendControlCmd({ type: 'pause' });
+    } else {
+      if (current.status === 'stopped') {
+        current.anchorPos = 0;
+        try { audio.currentTime = 0; } catch (e) {}
+        $('stoppedOverlay').hidden = true;
+      }
+      current.status = 'playing';
+      current.anchorTs = serverNow();
+      endedSent = false;
+      tryLocalPlay();
+      updatePlayIcon();
+      sendControlCmd({ type: 'play' });
+    }
   });
-  $('btnReplay').addEventListener('click', () => sendCmd({ type: 'play' }));
+  $('btnReplay').addEventListener('click', () => {
+    if (!current.hash) return;
+    current.anchorPos = 0;
+    current.anchorTs = serverNow();
+    current.status = 'playing';
+    endedSent = false;
+    try { audio.currentTime = 0; } catch (e) {}
+    $('stoppedOverlay').hidden = true;
+    tryLocalPlay();
+    updatePlayIcon();
+    sendControlCmd({ type: 'play' });
+  });
   $('btnAutoplayPlay').addEventListener('click', localPlayOnly);
-  $('volumeRange').addEventListener('input', (e) => { audio.volume = parseFloat(e.target.value); });
+  $('volumeRange').addEventListener('input', (e) => {
+    const v = parseFloat(e.target.value);
+    audio.volume = v;
+    prefs.volume = v;
+    savePrefs();
+  });
 
   document.addEventListener('keydown', (e) => {
     const tag = (document.activeElement && document.activeElement.tagName) || '';
@@ -1110,23 +1444,39 @@ function initSonoraApp() {
   updateOffsetLabel();
 
   /* ---- audio element events ---- */
-  audio.addEventListener('play', () => { autoplayBlocked = false; $('autoplayOverlay').hidden = true; updatePlayIcon(); });
-  audio.addEventListener('pause', updatePlayIcon);
+  audio.addEventListener('play', () => {
+    if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+    autoplayBlocked = false;
+    $('autoplayOverlay').hidden = true;
+    updatePlayIcon();
+  });
+  audio.addEventListener('pause', () => { updatePlayIcon(); drawWave(); });
   audio.addEventListener('playing', () => {
     sendCmd({ type: 'buffering', flag: false });
     correctionTick();
     updatePlayIcon();
   });
-  audio.addEventListener('waiting', () => sendCmd({ type: 'buffering', flag: true }));
+  audio.addEventListener('waiting', () => {
+    if (current.status === 'playing' && audio.src) sendCmd({ type: 'buffering', flag: true });
+  });
   audio.addEventListener('canplay', () => {
     if (current.status === 'playing' && audio.paused && !autoplayBlocked) tryLocalPlay();
     drawWave();
   });
-  audio.addEventListener('loadedmetadata', () => { drawWave(); updateTimeLabel(true); });
+  audio.addEventListener('canplaythrough', () => {
+    if (loadedHash && !activeBlobUrl) warmAudioCache(loadedHash);
+  });
+  audio.addEventListener('loadedmetadata', () => {
+    if (current.hash && current.status === 'paused' && Math.abs((audio.currentTime || 0) - current.anchorPos) > 0.2) {
+      try { audio.currentTime = current.anchorPos; } catch (e) {}
+    }
+    drawWave();
+    updateTimeLabel(true);
+  });
   audio.addEventListener('timeupdate', () => { drawWave(); updateTimeLabel(); });
   audio.addEventListener('ended', () => {
-    if (lastEndedEpoch !== current.epoch) {
-      lastEndedEpoch = current.epoch;
+    if (!endedSent && current.status === 'playing') {
+      endedSent = true;
       sendCmd({ type: 'ended', epoch: current.epoch });
     }
   });
@@ -1141,23 +1491,13 @@ function initSonoraApp() {
     requestAnimationFrame(rafLoop);
     if (!loadedHash) return;
     const t = (audio.currentTime || 0) + lyricOffsetSec;
+    if (audio.paused && t === lastRafTime && activeIdx !== -1) return;
+    lastRafTime = t;
     const idx = activeIndexAt(t);
-    if (idx >= 0 && lyricsData) {
-      const line = lyricsData.lines[idx];
-      const el = lineEls[idx];
-      if (line.words && el) {
-        const spans = el.querySelectorAll('.w');
-        line.words.forEach((w, i) => {
-          const span = spans[i];
-          if (!span) return;
-          const dur = Math.max(0.001, (w.end - w.start) || 0.001);
-          const p = Math.min(1, Math.max(0, (t - w.start) / dur));
-          span.style.setProperty('--p', p.toFixed(3));
-        });
-      }
-    }
+    updateLineWordFill(idx, t);
     updateLineClasses(t);
     updateTimeLabel();
+    if (prefs.beatBars && !audio.paused) drawWave();
   }
   requestAnimationFrame(rafLoop);
 
@@ -1215,10 +1555,20 @@ function initSonoraApp() {
       tt.title = t.title || '';
       const ar = document.createElement('div');
       ar.className = 'a';
-      ar.textContent = [t.artist, fmtBytes(t.size), t.addedBy ? `رفعها ${t.addedBy}` : ''].filter(Boolean).join(' · ');
+      ar.textContent = [
+        t.artist,
+        t.source === 'stream' ? 'بث مباشر' : fmtBytes(t.size),
+        t.addedBy ? `أضافها ${t.addedBy}` : '',
+      ].filter(Boolean).join(' · ');
       meta.appendChild(tt);
       meta.appendChild(ar);
       item.appendChild(meta);
+      if (t.source === 'stream') {
+        const spb = document.createElement('span');
+        spb.className = 'badge sp';
+        spb.textContent = t.origin === 'spotify' ? 'SPOTIFY' : 'STREAM';
+        item.appendChild(spb);
+      }
       const badge = document.createElement('span');
       badge.className = 'badge ' + (t.lyricsType || 'none');
       badge.textContent = t.lyricsType ? t.lyricsType.toUpperCase() : 'بدون ليركس';
@@ -1243,7 +1593,7 @@ function initSonoraApp() {
       });
       item.appendChild(del);
       item.addEventListener('click', () => {
-        sendCmd({ type: 'select', hash: t.hash });
+        sendControlCmd({ type: 'select', hash: t.hash });
         closeDrawer();
       });
       list.appendChild(item);
@@ -1290,13 +1640,14 @@ function initSonoraApp() {
     if (fill) fill.style.width = `${Math.round(p * 100)}%`;
     handle.st.textContent = `بيترفع… ${Math.round(p * 100)}%`;
   }
-  function xhrUpload(url, file, onProgress, attempt = 1) {
+  function xhrUpload(url, file, onProgress, contentType, attempt = 1) {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open('PUT', url, true);
+      if (contentType) xhr.setRequestHeader('Content-Type', contentType);
       xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded / e.total); };
       const retry = (msg) => {
-        if (attempt < 3) setTimeout(() => xhrUpload(url, file, onProgress, attempt + 1).then(resolve, reject), attempt * 1000);
+        if (attempt < 3) setTimeout(() => xhrUpload(url, file, onProgress, contentType, attempt + 1).then(resolve, reject), attempt * 1000);
         else reject(new Error(msg));
       };
       xhr.onload = () => {
@@ -1312,7 +1663,7 @@ function initSonoraApp() {
   // Large files go up in 2MB parts (each a short request); a failed part
   // retries on its own. Falls back to a single PUT when the server build
   // has no chunk endpoint (404, e.g. the legacy Cloudflare build).
-  async function uploadAudioChunked(hash, file, onProgress) {
+  async function uploadAudioChunked(hash, file, audioMime, onProgress) {
     const CHUNK = 2 * 1024 * 1024;
     const totalParts = Math.ceil(file.size / CHUNK);
     for (let i = 0; i < totalParts; i++) {
@@ -1321,7 +1672,7 @@ function initSonoraApp() {
         await xhrUpload(`/api/rooms/${room.code}/tracks/${hash}/audio/part/${i}`, slice, (p) => onProgress((i + p) / totalParts));
       } catch (e) {
         if (e && e.status === 404) {
-          await xhrUpload(`/api/rooms/${room.code}/tracks/${hash}/audio`, file, onProgress);
+          await xhrUpload(`/api/rooms/${room.code}/tracks/${hash}/audio`, file, onProgress, audioMime);
           return;
         }
         throw e;
@@ -1338,6 +1689,11 @@ function initSonoraApp() {
   const extOfName = (name) => {
     const i = String(name).lastIndexOf('.');
     return i > 0 ? String(name).slice(i + 1).toLowerCase() : '';
+  };
+  const guessAudioMime = (file) => {
+    if (file.type && file.type.startsWith('audio/')) return file.type;
+    const ext = extOfName(file.name);
+    return { mp3: 'audio/mpeg', flac: 'audio/flac', m4a: 'audio/mp4', ogg: 'audio/ogg', opus: 'audio/ogg', wav: 'audio/wav' }[ext] || 'audio/mpeg';
   };
   const mimeToExt = (mime) => ({ 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif' }[mime] || 'jpg');
   function splitFilename(name) {
@@ -1363,6 +1719,9 @@ function initSonoraApp() {
   async function uploadPair(pair) {
     const handle = addUploadRow(pair.audio.name, true);
     try {
+      if (pair.audio.size > 60 * 1024 * 1024) throw new Error('حجم الأغنية أكبر من 60MB');
+      if (pair.lyrics && pair.lyrics.file.size > 2 * 1024 * 1024) throw new Error('ملف الليكس أكبر من 2MB');
+      if (pair.cover && pair.cover.size > 5 * 1024 * 1024) throw new Error('الصورة أكبر من 5MB');
       const buf = await pair.audio.arrayBuffer();
       const hash = await C.sha256Hex(buf);
       const chkR = await fetch(`/api/rooms/${room.code}/tracks/check`, {
@@ -1377,10 +1736,15 @@ function initSonoraApp() {
         setRowStatus(handle, 'موجودة أصلًا في الغرفة');
         return;
       }
+      const audioMime = guessAudioMime(pair.audio);
+      await putCachedAudio(hash, pair.audio);
+      const id3Slice = buf.slice(0, Math.min(buf.byteLength, 4 * 1024 * 1024));
+      // Precompute waveform peaks once on the uploader side (zero extra copy after id3Slice).
+      const peaksPromise = decodePeaksFromBuffer(buf).catch(() => null);
       if (pair.audio.size > 4 * 1024 * 1024) {
-        await uploadAudioChunked(hash, pair.audio, (p) => setRowProgress(handle, p));
+        await uploadAudioChunked(hash, pair.audio, audioMime, (p) => setRowProgress(handle, p));
       } else {
-        await xhrUpload(`/api/rooms/${room.code}/tracks/${hash}/audio`, pair.audio, (p) => setRowProgress(handle, p));
+        await xhrUpload(`/api/rooms/${room.code}/tracks/${hash}/audio`, pair.audio, (p) => setRowProgress(handle, p), audioMime);
       }
       let lyricsType = null;
       if (pair.lyrics) {
@@ -1392,7 +1756,7 @@ function initSonoraApp() {
         lyricsType = pair.lyrics.ext;
       }
       let meta = {};
-      try { meta = C.parseID3(await pair.audio.slice(0, 4 * 1024 * 1024).arrayBuffer()); } catch (e) {}
+      try { meta = C.parseID3(id3Slice); } catch (e) {}
       let coverExt = null;
       if (meta.cover) {
         coverExt = mimeToExt(meta.cover.mime);
@@ -1407,6 +1771,8 @@ function initSonoraApp() {
       }
       let durationSec = meta.durationSec || null;
       if (!durationSec) durationSec = await probeDuration(pair.audio);
+      const peaksData = await peaksPromise;
+      if (peaksData && peaksData.length) peaksCache.set(hash, peaksData);
       const fromName = splitFilename(pair.audio.name);
       const r = await fetch(`/api/rooms/${room.code}/tracks/complete`, {
         method: 'POST',
@@ -1418,6 +1784,8 @@ function initSonoraApp() {
           durationSec,
           lyricsType,
           coverExt,
+          audioMime,
+          peaks: peaksData,
           addedBy: room.name,
         }),
       });
@@ -1461,6 +1829,39 @@ function initSonoraApp() {
     dropZone.classList.remove('dragging');
     if (e.dataTransfer) handleFiles(e.dataTransfer.files);
   });
+
+  /* ---- Direct background stream (search / YouTube / Spotify link, zero disk audio) ---- */
+  async function addFromStream() {
+    if (!room) return;
+    const qInput = $('streamQuery');
+    const btn = $('btnStreamAdd');
+    const query = qInput.value.trim();
+    if (!query) { qInput.focus(); return; }
+    const handle = addUploadRow(query.length > 36 ? query.slice(0, 36) + '…' : query, true);
+    const fill = handle.row.querySelector('.bar i');
+    if (fill) fill.style.width = '45%';
+    handle.st.textContent = 'جاري جلب البث والليركس…';
+    btn.disabled = true;
+    try {
+      const r = await fetch(`/api/rooms/${room.code}/stream`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ query, addedBy: room.name, autoPlay: true }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok || !data.ok) throw new Error(data.error || 'تعذر تشغيل الأغنية');
+      qInput.value = '';
+      if (fill) fill.style.width = '100%';
+      setRowStatus(handle, `تمت إضافة ${data.count} أغنية للبث المباشر ✓`, false);
+      if (data.count === 1) closeDrawer();
+    } catch (e) {
+      setRowStatus(handle, e.message || 'فشل جلب البث', true);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+  $('btnStreamAdd').addEventListener('click', addFromStream);
+  $('streamQuery').addEventListener('keydown', (e) => { if (e.key === 'Enter') addFromStream(); });
 
   renderTrackList();
 }

@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const core = require('../public/app.js');
-const { parseTimecode, parseTTML, parseLRC, parseID3, targetPosition, driftAction, estimateOffset, pairDroppedFiles } = core;
+const { parseTimecode, parseTTML, parseLRC, parseID3, targetPosition, driftAction, estimateOffset, pairDroppedFiles, extractPeaksFromSamples } = core;
 
 const fixture = (name) => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8');
 
@@ -193,4 +193,36 @@ test('pairDroppedFiles: same-basename sidecar image beats generic cover', () => 
 test('pairDroppedFiles: lyrics-only drop yields nothing', () => {
   const F = (name) => ({ name });
   assert.deepEqual(pairDroppedFiles([F('x.ttml'), F('y.lrc')]), []);
+});
+
+test('parseTimecode handles s and ms suffixes', () => {
+  assert.equal(parseTimecode('12.5s'), 12.5);
+  assert.equal(parseTimecode('1500ms'), 1.5);
+});
+
+test('parseTTML handles comments and dur attribute without throwing', () => {
+  const xml = '<tt><body><!-- <p begin="0:01">ignored</p> --><p begin="10s" dur="2.5s">hello</p><p begin="20s"></p></body></tt>';
+  const r = parseTTML(xml);
+  assert.equal(r.lines.length, 1);
+  assert.equal(r.lines[0].start, 10);
+  assert.equal(r.lines[0].end, 12.5);
+  assert.equal(r.lines[0].text, 'hello');
+});
+
+test('parseID3 does not infinite-loop on huge/unsigned v2.3 frame size', () => {
+  const badFrame = Buffer.concat([
+    Buffer.from('TXXX', 'ascii'),
+    Buffer.from([0x80, 0x00, 0x00, 0x10]), // high bit set -> negative if signed!
+    Buffer.from([0, 0]),
+    Buffer.from('payload'),
+  ]);
+  const header = Buffer.concat([Buffer.from('ID3', 'ascii'), Buffer.from([3, 0, 0]), Buffer.from(syncsafe(badFrame.length))]);
+  const buf = Buffer.concat([header, badFrame]);
+  assert.deepEqual(parseID3(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)), {});
+});
+
+test('extractPeaksFromSamples returns bounded [0,1] peaks', () => {
+  const samples = new Float32Array([0, 0.5, -0.8, 1.4, -0.2, 0.1]);
+  const peaks = extractPeaksFromSamples(samples, 3);
+  assert.deepEqual(peaks, [0.5, 1, 0.2]);
 });

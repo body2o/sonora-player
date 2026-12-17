@@ -1,7 +1,8 @@
 // Integration smoke test against `wrangler dev --local` at 127.0.0.1:8787.
 // Run: npm run dev (background), then: npm run smoke
-const BASE = 'http://127.0.0.1:8787';
-const WS_BASE = 'ws://127.0.0.1:8787';
+const PORT = process.env.PORT || '8787';
+const BASE = `http://127.0.0.1:${PORT}`;
+const WS_BASE = `ws://127.0.0.1:${PORT}`;
 
 function assert(cond, label) {
   if (!cond) throw new Error(`ASSERT FAIL: ${label}`);
