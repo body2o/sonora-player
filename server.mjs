@@ -479,8 +479,9 @@ server.on('upgrade', (req, socket, head) => {
 });
 
 await loadRooms();
-server.listen(PORT, HOST, () => {
-  console.log(`Sonora Sync server listening on ${HOST}:${PORT} (${rooms.size} room(s) restored)`);
+// Bind dual-stack (IPv4+IPv6): SSHunnels resolving "localhost" may try ::1 first.
+server.listen(PORT, () => {
+  console.log(`Sonora Sync server listening on port ${PORT} (${rooms.size} room(s) restored)`);
 });
 
 for (const sig of ['SIGTERM', 'SIGINT']) {
