@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: sonora-sync
+    env: node
+    plan: free
+    buildCommand: npm install --omit=dev
+    startCommand: node server.mjs
+    healthCheckPath: /
+    envVars:
+      - key: NODE_VERSION
+        value: "20"

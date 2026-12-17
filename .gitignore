@@ -1,0 +1,7 @@
+node_modules/
+.wrangler/
+.superpowers/
+*.log
+uploads/
+data/
+dist/

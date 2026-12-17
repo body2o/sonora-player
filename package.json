@@ -1,0 +1,22 @@
+{
+  "name": "sonora-player",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Sonora Sync - online synced enhanced-lyrics player (portable Node server; Cloudflare Worker build in src/ also kept)",
+  "scripts": {
+    "dev": "wrangler dev --local --port 8787",
+    "start": "node server.mjs",
+    "test": "node --test tests/parsers.test.mjs",
+    "smoke": "node tests/room.smoke.mjs",
+    "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "ws": "^8.23.3"
+  },
+  "devDependencies": {
+    "wrangler": "^4.175.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
