@@ -1290,19 +1290,51 @@ function initSonoraApp() {
     if (fill) fill.style.width = `${Math.round(p * 100)}%`;
     handle.st.textContent = `بيترفع… ${Math.round(p * 100)}%`;
   }
-  function xhrUpload(url, file, onProgress) {
+  function xhrUpload(url, file, onProgress, attempt = 1) {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open('PUT', url, true);
       xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded / e.total); };
+      const retry = (msg) => {
+        if (attempt < 3) setTimeout(() => xhrUpload(url, file, onProgress, attempt + 1).then(resolve, reject), attempt * 1000);
+        else reject(new Error(msg));
+      };
       xhr.onload = () => {
         if (xhr.status >= 200 && xhr.status < 300) resolve();
-        else reject(new Error(xhr.status === 413 ? 'الحجم أكبر من الحد المسموح به حاليًا' : 'الرفع فشل'));
+        else if (xhr.status === 413) reject(new Error('الحجم أكبر من الحد المسموح به حاليًا'));
+        else if (xhr.status === 404 || xhr.status === 405) { const e = new Error('الرفع فشل'); e.status = xhr.status; reject(e); }
+        else retry('الرفع فشل');
       };
-      xhr.onerror = () => reject(new Error('مشكلة في الاتصال أثناء الرفع'));
+      xhr.onerror = () => retry('مشكلة في الاتصال أثناء الرفع');
       xhr.send(file);
     });
   }
+  // Large files go up in 2MB parts (each a short request); a failed part
+  // retries on its own. Falls back to a single PUT when the server build
+  // has no chunk endpoint (404, e.g. the legacy Cloudflare build).
+  async function uploadAudioChunked(hash, file, onProgress) {
+    const CHUNK = 2 * 1024 * 1024;
+    const totalParts = Math.ceil(file.size / CHUNK);
+    for (let i = 0; i < totalParts; i++) {
+      const slice = file.slice(i * CHUNK, Math.min(file.size, (i + 1) * CHUNK));
+      try {
+        await xhrUpload(`/api/rooms/${room.code}/tracks/${hash}/audio/part/${i}`, slice, (p) => onProgress((i + p) / totalParts));
+      } catch (e) {
+        if (e && e.status === 404) {
+          await xhrUpload(`/api/rooms/${room.code}/tracks/${hash}/audio`, file, onProgress);
+          return;
+        }
+        throw e;
+      }
+    }
+    const r = await fetch(`/api/rooms/${room.code}/tracks/${hash}/audio/assemble`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ parts: totalParts }),
+    });
+    if (!r.ok) throw new Error('تجميع الأغنية فشل');
+  }
+
   const extOfName = (name) => {
     const i = String(name).lastIndexOf('.');
     return i > 0 ? String(name).slice(i + 1).toLowerCase() : '';
@@ -1345,7 +1377,11 @@ function initSonoraApp() {
         setRowStatus(handle, 'موجودة أصلًا في الغرفة');
         return;
       }
-      await xhrUpload(`/api/rooms/${room.code}/tracks/${hash}/audio`, pair.audio, (p) => setRowProgress(handle, p));
+      if (pair.audio.size > 4 * 1024 * 1024) {
+        await uploadAudioChunked(hash, pair.audio, (p) => setRowProgress(handle, p));
+      } else {
+        await xhrUpload(`/api/rooms/${room.code}/tracks/${hash}/audio`, pair.audio, (p) => setRowProgress(handle, p));
+      }
       let lyricsType = null;
       if (pair.lyrics) {
         const lr = await fetch(`/api/rooms/${room.code}/tracks/${hash}/lyrics?ext=${pair.lyrics.ext}`, {

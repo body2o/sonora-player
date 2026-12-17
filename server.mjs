@@ -89,8 +89,11 @@ function httpError(status, message) {
 }
 function sendJson(res, obj, status = 200) {
   const body = JSON.stringify(obj);
-  res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
-  res.end(body);
+  try {
+    if (res.destroyed || res.writableEnded) return;
+    res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
+    res.end(body);
+  } catch { /* client already gone (e.g. aborted upload) — never crash */ }
 }
 async function readBody(req, maxBytes, label) {
   const chunks = [];
@@ -299,6 +302,58 @@ async function handleApi(req, res, url) {
     return sendJson(res, { ok: true, track });
   }
 
+  // Chunked audio upload (large files): parts then assemble. Each part is a
+  // short request so long transfers survive tunnel hiccups; a failed part
+  // can be retried by the client without restarting the whole upload.
+  const partMatch = rest.match(/^tracks\/([a-f0-9]{64})\/audio\/part\/(\d{1,5})$/);
+  if (partMatch && method === 'PUT') {
+    const [, hash, idxStr] = partMatch;
+    const idx = Number(idxStr);
+    if (!Number.isInteger(idx) || idx < 0 || idx > 10000) return sendJson(res, { error: 'رقم جزء غير صالح' }, 400);
+    const buf = await readBody(req, 8 * 1024 * 1024, 'الجزء');
+    const partsDir = path.join(trackDir(code, hash), 'parts');
+    await fsp.mkdir(partsDir, { recursive: true });
+    await fsp.writeFile(path.join(partsDir, `part-${String(idx).padStart(5, '0')}`), buf);
+    return sendJson(res, { ok: true, index: idx, size: buf.byteLength });
+  }
+
+  const assembleMatch = rest.match(/^tracks\/([a-f0-9]{64})\/audio\/assemble$/);
+  if (assembleMatch && method === 'POST') {
+    const hash = assembleMatch[1];
+    const { parts } = await readJson(req);
+    const n = Number(parts);
+    if (!Number.isInteger(n) || n < 1 || n > 10000) return sendJson(res, { error: 'عدد أجزاء غير صالح' }, 400);
+    const partsDir = path.join(trackDir(code, hash), 'parts');
+    for (let i = 0; i < n; i++) {
+      try { await fsp.stat(path.join(partsDir, `part-${String(i).padStart(5, '0')}`)); }
+      catch { return sendJson(res, { error: 'في أجزاء ناقصة' }, 400); }
+    }
+    const outPath = mediaPath(code, hash, 'audio');
+    await fsp.mkdir(trackDir(code, hash), { recursive: true });
+    await new Promise((resolve, reject) => {
+      const out = fs.createWriteStream(outPath);
+      out.on('error', reject);
+      out.on('finish', resolve);
+      (async () => {
+        try {
+          for (let i = 0; i < n; i++) {
+            const pf = path.join(partsDir, `part-${String(i).padStart(5, '0')}`);
+            await new Promise((res2, rej2) => {
+              const rs = fs.createReadStream(pf);
+              rs.on('error', rej2);
+              rs.on('end', res2);
+              rs.pipe(out, { end: false });
+            });
+          }
+          out.end();
+        } catch (e) { out.destroy(); reject(e); }
+      })();
+    });
+    await fsp.rm(partsDir, { recursive: true, force: true });
+    const stat = await fsp.stat(outPath);
+    return sendJson(res, { ok: true, size: stat.size });
+  }
+
   const mediaMatch = rest.match(/^tracks\/([a-f0-9]{64})\/(audio|lyrics|cover)$/);
   if (mediaMatch) {
     const [, hash, kind] = mediaMatch;
@@ -444,6 +499,8 @@ async function serveStatic(req, res, url) {
 
 const server = http.createServer((req, res) => {
   (async () => {
+    req.on('error', () => {});
+    res.on('error', () => {});
     try {
       const url = new URL(req.url, 'http://localhost');
       if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url);
@@ -452,8 +509,8 @@ const server = http.createServer((req, res) => {
     } catch (e) {
       if (e && e.status) return sendJson(res, { error: e.message }, e.status);
       console.error('request failed:', e);
-      if (!res.headersSent) sendJson(res, { error: 'حصلت مشكلة في السيرفر' }, 500);
-      else res.end();
+      if (!res.headersSent && !res.destroyed) sendJson(res, { error: 'حصلت مشكلة في السيرفر' }, 500);
+      else { try { res.end(); } catch {} }
     }
   })();
 });
@@ -477,6 +534,9 @@ server.on('upgrade', (req, socket, head) => {
     ws.on('error', () => {});
   });
 });
+
+process.on('unhandledRejection', (err) => console.error('unhandledRejection:', err));
+process.on('uncaughtException', (err) => console.error('uncaughtException:', err));
 
 await loadRooms();
 // Bind dual-stack (IPv4+IPv6): SSHunnels resolving "localhost" may try ::1 first.
